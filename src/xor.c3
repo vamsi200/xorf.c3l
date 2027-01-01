@@ -1,26 +1,14 @@
-module xor <Type>;
+module xor <Type> @local;
 
-import std::collections;
+import xorf::common @public;
 import std::math::random;
 import std::bits;
 
-
-struct InternalHashSet {
-    ulong hash;
-    usz[3] hset;
-}
-
-struct KeyIndex {
-    ulong hash;
-    usz index;
-}
-
-struct HSet {
-    uint count;
-    ulong mask;
-}
-
-struct XorFilter {
+<*
+ Immutable XOR membership filter using fingerprints in three disjoint blocks.
+ Owns the fingerprint array; release with free(). Do not free shallow copies.
+*>
+struct XorFilter @public {
     Allocator allocator;
     ulong seed;
     usz block_size;
@@ -28,41 +16,29 @@ struct XorFilter {
     Type[] fingerprints;
 }
 
-faultdef DUPLICATE_KEYS, CONSTRUCTION_FAILED;
-const int MAX_ATTEMPTS = 100;
+faultdef DUPLICATE_KEYS @public, CONSTRUCTION_FAILED @public;
 
-fn bool keys_are_distinct(ulong[] keys) => @pool() {
-    HashSet{ulong} set;
-    set.tinit(keys.len);
-    defer set.free();
-
-    foreach (key : keys) {
-        if (set.contains(key)) return false;
-        set.add(key);
-    }
-
-    return true;
-}
-
-fn ulong fmix64(ulong key, ulong seed) @inline {
-    ulong hash = key + seed;
-
-    hash ^= hash >> 33U;
-    hash *= 0xff51afd7ed558ccd;
-    hash ^= hash >> 33U;
-    hash *= 0xc4ceb9fe1a85ec53;
-    hash ^= hash >> 33U;
-
-    return hash;
-}
-
+<*
+ Map a hash to a position within one of the three blocks.
+ @param block : `Block number (0 to 2).`
+ @param block_length : `Number of slots in a block.`
+ @param hash : `Mixed hash.`
+ @return `Index relative to the selected block.`
+*>
 fn usz xor_h(usz block, usz block_length, ulong hash) @inline {
     uint rot = (uint)hash.rotl((ulong)block * 21);
-    return (usz)(((ulong)rot * block_length) >> 32);
+    return common::reduce(rot, block_length);
 }
 
+<*
+ Compute the mixed hash and three block-relative positions.
+ @param key : `Input key.`
+ @param block_length : `Number of slots in each block.`
+ @param seed : `Construction seed.`
+ @return `Hash and three positions.`
+*>
 fn InternalHashSet hset(ulong key, usz block_length, ulong seed) @inline {
-    ulong hash = fmix64(key, seed);
+    ulong hash = common::fmix64(key, seed);
 
     return {
         .hash = hash,
@@ -74,17 +50,9 @@ fn InternalHashSet hset(ulong key, usz block_length, ulong seed) @inline {
     };
 }
 
-macro void @enqueue(h, q, #q_sizes, block, idx) {
-    if (h[block][idx].count == 1) {
-        q[block][#q_sizes[block]] = {
-            .hash = h[block][idx].mask,
-            .index = (usz)idx,
-        };
-
-        #q_sizes[block] += 1;
-    }
-}
-
+<*
+ Peel queued singleton positions and record the reverse assignment order.
+*>
 macro void @dequeue(h, q, #q_sizes, stack, #stack_size, block_length, $block, $a, $b) {
     usz index;
 
@@ -106,14 +74,20 @@ macro void @dequeue(h, q, #q_sizes, stack, #stack_size, block_length, $block, $a
             h[$j][index].mask ^= ki.hash;
             h[$j][index].count -= 1;
 
-            @enqueue(h, q, #q_sizes, $j, index);
+            common::@enqueue(h[$j], q[$j], #q_sizes[$j], index);
         $endforeach
     }
 }
 
-fn ulong fingerprint(ulong hash) @inline => hash ^ (hash >> 32);
-
-fn XorFilter? init(Allocator allocator, ulong[] keys) {
+<*
+ Build a XOR filter from distinct 64-bit keys. Input keys are not retained.
+ Duplicate keys are not checked; use init_checked() for untrusted input.
+ An empty input produces an empty filter without fingerprint storage.
+ @param allocator : `Allocator for construction and fingerprint storage.`
+ @param keys : `Distinct keys to insert.`
+ @return `Owned filter, or CONSTRUCTION_FAILED. Release with free().`
+*>
+fn XorFilter? init(Allocator allocator, ulong[] keys) @public {
     sz keys_len = keys.len;
 
     if (keys_len == 0) {
@@ -151,14 +125,14 @@ fn XorFilter? init(Allocator allocator, ulong[] keys) {
     sz stack_size;
 
     SplitMix64 spx_seed;
-    spx_seed.set(1);
+    spx_seed.set(common::INIT_SEED);
 
     ulong seed = spx_seed.next_long();
 
     int attempts = 0;
 
     while (true) {
-        if (++attempts > MAX_ATTEMPTS) return CONSTRUCTION_FAILED~;
+        if (++attempts > common::MAX_ATTEMPTS) return CONSTRUCTION_FAILED~;
 
         foreach (key : keys) {
             InternalHashSet hs = hset(key, (usz)block_length, seed);
@@ -173,7 +147,7 @@ fn XorFilter? init(Allocator allocator, ulong[] keys) {
 
         for (int i = 0; i < 3; i++) {
             for (sz idx = 0; idx < block_length; idx++) {
-                @enqueue(h, q, q_sizes, i, idx);
+                common::@enqueue(h[i], q[i], q_sizes[i], idx);
             }
         }
 
@@ -202,7 +176,7 @@ fn XorFilter? init(Allocator allocator, ulong[] keys) {
         usz h1 = xor_h(1, (usz)block_length, ki.hash) + (usz)block_length;
         usz h2 = xor_h(2, (usz)block_length, ki.hash) + 2 * (usz)block_length;
 
-        fingerprints[ki.index] = (Type)fingerprint(
+        fingerprints[ki.index] = (Type)common::fingerprint(
             ki.hash
         ) ^ fingerprints[h0] ^ fingerprints[h1] ^ fingerprints[h2];
     }
@@ -216,12 +190,24 @@ fn XorFilter? init(Allocator allocator, ulong[] keys) {
     };
 }
 
-fn XorFilter? init_checked(Allocator allocator, ulong[] keys) {
-    if (!keys_are_distinct(keys)) return DUPLICATE_KEYS~;
+<*
+ Build a XOR filter after checking that all input keys are distinct.
+ @param allocator : `Allocator for construction and fingerprint storage.`
+ @param keys : `Keys to insert.`
+ @return `Owned filter, DUPLICATE_KEYS, or CONSTRUCTION_FAILED. Release with free().`
+*>
+fn XorFilter? init_checked(Allocator allocator, ulong[] keys) @public {
+    if (!common::keys_are_distinct(keys)) return DUPLICATE_KEYS~;
 
     return init(allocator, keys);
 }
 
+<*
+ Test approximate membership of a key. Successfully inserted keys always match.
+ Absent keys may match with probability approximately 2^(-fingerprint bits).
+ @param key : `Key to look up.`
+ @return `False if absent; true if possibly present.`
+*>
 fn bool XorFilter.contains(self, ulong key) {
     if (self.key_count == 0) return false;
 
@@ -232,23 +218,41 @@ fn bool XorFilter.contains(self, ulong key) {
     Type f1 = self.fingerprints[hs.hset[1] + len];
     Type f2 = self.fingerprints[hs.hset[2] + 2 * len];
 
-    return (Type)fingerprint(hs.hash) == (f0 ^ f1 ^ f2);
+    return (Type)common::fingerprint(hs.hash) == (f0 ^ f1 ^ f2);
 }
 
+<*
+ Get the number of keys used to construct the filter.
+ @return `Number of inserted keys.`
+*>
 fn usz XorFilter.len(self) @inline => self.key_count;
+
+<*
+ Get the number of allocated fingerprint slots.
+ @return `Fingerprint capacity in elements.`
+*>
 fn usz XorFilter.capacity(self) @inline => self.fingerprints.len;
+
+<*
+ Check whether the filter contains no inserted keys.
+ @return `True if no keys were inserted.`
+*>
 fn bool XorFilter.is_empty(self) @inline => self.key_count == 0;
+
+<*
+ Get the size of the fingerprint array, excluding metadata and allocator overhead.
+ @return `Fingerprint storage size in bytes.`
+*>
 fn usz XorFilter.size_bytes(self) @inline => self.fingerprints.len * Type::size;
 
-fn void XorFilter.free(&self) {
-    if (self.fingerprints.len > 0) {
-        alloc::free(self.allocator, self.fingerprints);
-    }
-
-    *self = { };
-}
+<*
+ Release fingerprint storage using the original allocator and reset the filter.
+ Safe to call repeatedly on the same filter or on a zero-initialized filter.
+*>
+fn void XorFilter.free(&self) => common::@free(self);
 
 module xor;
+
 alias Xor8 = XorFilter{char};
 alias Xor16 = XorFilter{ushort};
 alias Xor32 = XorFilter{uint};

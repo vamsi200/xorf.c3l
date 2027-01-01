@@ -1,16 +1,18 @@
-module binaryfuse <Type>;
+module binaryfuse <Type> @local;
 
-import std::collections;
+import xorf::common @public;
 import std::math;
 import std::math::random;
 
-const uint ARITY              = 3;
 const uint MAX_SEGMENT_LENGTH = 262144;
-const uint MAX_ATTEMPTS       = 100;
 
-faultdef DUPLICATE_KEYS, CONSTRUCTION_FAILED, CAPACITY_EXCEEDED;
+faultdef DUPLICATE_KEYS @public, CONSTRUCTION_FAILED @public, CAPACITY_EXCEEDED @public;
 
-struct BinaryFuseFilter {
+<*
+ Immutable binary fuse membership filter using fingerprints in three consecutive segments.
+ Owns the fingerprint array; release with free().
+*>
+struct BinaryFuseFilter @public {
     Allocator allocator;
     ulong seed;
     uint segment_length;
@@ -20,33 +22,11 @@ struct BinaryFuseFilter {
     Type[] fingerprints;
 }
 
-fn bool keys_are_distinct(ulong[] keys) => @pool() {
-    HashSet{ulong} set;
-    set.tinit(keys.len);
-    defer set.free();
-
-    foreach (key : keys) {
-        if (set.contains(key)) return false;
-        set.add(key);
-    }
-
-    return true;
-}
-
-fn ulong fmix64(ulong key, ulong seed) @inline {
-    ulong hash = key + seed;
-
-    hash ^= hash >> 33U;
-    hash *= 0xff51afd7ed558ccd;
-    hash ^= hash >> 33U;
-    hash *= 0xc4ceb9fe1a85ec53;
-    hash ^= hash >> 33U;
-
-    return hash;
-}
-
-fn ulong fingerprint(ulong hash) @inline => hash ^ (hash >> 32);
-
+<*
+ Choose a power-of-two segment length based on the input size.
+ @param size : `Number of input keys.`
+ @return `Segment length, capped at 262144 slots.`
+*>
 fn uint calculate_segment_length(usz size) {
     if (size == 0) return 4;
 
@@ -57,6 +37,11 @@ fn uint calculate_segment_length(usz size) {
     return 1U << exponent;
 }
 
+<*
+ Calculate the target fingerprint capacity multiplier.
+ @param size : `Number of input keys.`
+ @return `Capacity multiplier of at least 1.125.`
+*>
 fn double calculate_size_factor(usz size) {
     if (size <= 1) return 1.125;
 
@@ -65,6 +50,14 @@ fn double calculate_size_factor(usz size) {
     return factor > 1.125 ? factor : 1.125;
 }
 
+<*
+ Map a mixed hash to three fingerprint positions in consecutive segments.
+ @param hash : `Mixed hash.`
+ @param segment_length : `Fingerprint slots per segment.`
+ @param segment_length_mask : `Segment length minus one.`
+ @param segment_count_length : `Total length of valid starting segments.`
+ @return `Three absolute fingerprint indices.`
+*>
 fn uint[3] hash_of_hash(
     ulong hash,
     uint segment_length,
@@ -82,14 +75,23 @@ fn uint[3] hash_of_hash(
     return { h0, h1, h2 };
 }
 
+<*
+ Wrap a position in the three-element index cycle.
+*>
 fn char mod3(char x) @inline => x > 2 ? x - 3 : x;
 
+<*
+ Calculate the number of high hash bits used for construction buckets.
+*>
 fn uint calculate_block_bits(uint segment_count) @inline {
     uint bits = 1;
     while ((1UL << bits) < segment_count) bits += 1;
     return bits;
 }
 
+<*
+ Queue a fingerprint position when exactly one unpeeled key remains.
+*>
 macro void @enqueue(counts, queue, #queue_size, index) {
     if ((counts[index] >> 2) == 1) {
         queue[#queue_size] = index;
@@ -97,6 +99,9 @@ macro void @enqueue(counts, queue, #queue_size, index) {
     }
 }
 
+<*
+ Remove a key from one packed counter and enqueue any new singleton.
+*>
 macro void @remove(counts, hashes, queue, #queue_size, index, hash, pos) {
     counts[index] -= 4;
     counts[index] ^= pos;
@@ -105,6 +110,9 @@ macro void @remove(counts, hashes, queue, #queue_size, index, hash, pos) {
     @enqueue(counts, queue, #queue_size, index);
 }
 
+<*
+ Peel queued singleton positions and record the reverse assignment order.
+*>
 macro void @dequeue(
     counts,
     hashes,
@@ -150,7 +158,15 @@ macro void @dequeue(
     }
 }
 
-fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
+<*
+ Build a binary fuse filter from distinct 64-bit keys. Input keys are not retained.
+ Duplicate keys are not checked; use init_checked() for untrusted input.
+ An empty input produces an empty filter without fingerprint storage.
+ @param allocator : `Allocator for construction and fingerprint storage.`
+ @param keys : `Distinct keys to insert.`
+ @return `Owned filter, or CONSTRUCTION_FAILED or CAPACITY_EXCEEDED. Release with free().`
+*>
+fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) @public {
     usz size = keys.len;
 
     if (size == 0) return { .allocator = allocator };
@@ -164,14 +180,14 @@ fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
     ulong target_capacity        = size > 1 ? (ulong)math::round((double)size * size_factor) : 0;
     ulong physical_segment_count = (target_capacity + segment_length - 1) / segment_length;
 
-    if (physical_segment_count < ARITY) physical_segment_count = ARITY;
+    if (physical_segment_count < common::ARITY) physical_segment_count = common::ARITY;
 
     ulong total_capacity = physical_segment_count * segment_length;
 
     if (total_capacity > 0xffffffffUL) return CAPACITY_EXCEEDED~;
 
     uint capacity             = (uint)total_capacity;
-    uint segment_count        = (uint)physical_segment_count - (ARITY - 1);
+    uint segment_count        = (uint)physical_segment_count - (common::ARITY - 1);
     uint segment_count_length = segment_count * segment_length;
     bool try_smaller_segment  = size > 4 && size < 1000000;
     uint max_segment_count    = try_smaller_segment ? segment_count * 2 + 2 : segment_count;
@@ -195,14 +211,14 @@ fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
     order[size] = 1;
 
     SplitMix64 rng;
-    rng.set(1);
+    rng.set(common::INIT_SEED);
 
     ulong seed = rng.next_long();
 
     usz peeled = 0;
     uint[5] h012;
 
-    for (uint iteration = 1; iteration <= MAX_ATTEMPTS; iteration++) {
+    for (uint iteration = 1; iteration <= common::MAX_ATTEMPTS; iteration++) {
         // Try an alternative segment layout.
         if (try_smaller_segment) {
             switch (iteration % 4) {
@@ -244,7 +260,7 @@ fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
         bool error = false;
 
         foreach (key : keys) {
-            ulong hash = fmix64(key, seed);
+            ulong hash = common::fmix64(key, seed);
 
             if (hash == 0) {
                 error = true;
@@ -345,7 +361,7 @@ fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
         ulong hash = order[i - 1];
         char pos   = positions[i - 1];
 
-        Type fp = (Type)fingerprint(hash);
+        Type fp = (Type)common::fingerprint(hash);
 
         uint[3] indices = hash_of_hash(
             hash,
@@ -374,15 +390,27 @@ fn BinaryFuseFilter? init(Allocator allocator, ulong[] keys) {
     };
 }
 
-fn BinaryFuseFilter? init_checked(Allocator allocator, ulong[] keys) {
-    if (!keys_are_distinct(keys)) return DUPLICATE_KEYS~;
+<*
+ Build a binary fuse filter after checking that all input keys are distinct.
+ @param allocator : `Allocator for construction and fingerprint storage.`
+ @param keys : `Keys to insert.`
+ @return `Owned filter, DUPLICATE_KEYS, or CONSTRUCTION_FAILED or CAPACITY_EXCEEDED. Release with free().`
+*>
+fn BinaryFuseFilter? init_checked(Allocator allocator, ulong[] keys) @public {
+    if (!common::keys_are_distinct(keys)) return DUPLICATE_KEYS~;
     return init(allocator, keys);
 }
 
+<*
+ Test approximate membership of a key. Successfully inserted keys always match.
+ Absent keys may match with probability approximately 2^(-fingerprint bits).
+ @param key : `Key to look up.`
+ @return `False if absent; true if possibly present.`
+*>
 fn bool BinaryFuseFilter.contains(self, ulong key) @inline {
     if (self.key_count == 0) return false;
 
-    ulong hash = fmix64(key, self.seed);
+    ulong hash = common::fmix64(key, self.seed);
 
     uint[3] indices = hash_of_hash(
         hash,
@@ -391,26 +419,42 @@ fn bool BinaryFuseFilter.contains(self, ulong key) @inline {
         self.segment_count_length
     );
 
-    Type fp = (Type)fingerprint(hash);
+    Type fp = (Type)common::fingerprint(hash);
 
     return fp
         == (self.fingerprints[indices[0]] ^ self.fingerprints[indices[1]]
             ^ self.fingerprints[indices[2]]);
 }
 
+<*
+ Get the number of keys used to construct the filter.
+ @return `Number of inserted keys.`
+*>
 fn usz BinaryFuseFilter.len(self) @inline => self.key_count;
+
+<*
+ Get the number of allocated fingerprint slots.
+ @return `Fingerprint capacity in elements.`
+*>
 fn usz BinaryFuseFilter.capacity(self) @inline => self.fingerprints.len;
+
+<*
+ Check whether the filter contains no inserted keys.
+ @return `True if no keys were inserted.`
+*>
 fn bool BinaryFuseFilter.is_empty(self) @inline => self.key_count == 0;
+
+<*
+ Get the size of the fingerprint array, excluding metadata and allocator overhead.
+ @return `Fingerprint storage size in bytes.`
+*>
 fn usz BinaryFuseFilter.size_bytes(self) @inline => self.fingerprints.len * Type::size;
 
-fn void BinaryFuseFilter.free(&self) {
-    if (self.fingerprints.len > 0) {
-        alloc::free(self.allocator, self.fingerprints);
-    }
-
-    *self = { };
-}
-
+<*
+ Release fingerprint storage using the original allocator and reset the filter.
+ Safe to call repeatedly on the same filter or on a zero-initialized filter.
+*>
+fn void BinaryFuseFilter.free(&self) => common::@free(self);
 
 module binaryfuse;
 

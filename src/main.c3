@@ -2,6 +2,7 @@ module xorf;
 import std::io;
 import xor;
 import std::math::random;
+import binaryfuse;
 
 fn ulong[] generate_keys(usz n) {
     ulong[] vals = alloc::new_array(tmem, ulong, (sz)n);
@@ -17,10 +18,12 @@ fn ulong[] generate_keys(usz n) {
 }
 
 fn int main(String[] args) {
-    usz n = 100_000;
+    usz n = 1_000_000;
 
     ulong[] vals = generate_keys(n);
-    Xor8 val     = xor::init(tmem, vals)!!;
+
+    BinaryFuse32 val = binaryfuse::init32(tmem, vals)!!;
+    defer val.free();
 
     usz found = 0;
 
