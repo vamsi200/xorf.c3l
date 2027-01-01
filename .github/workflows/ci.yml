@@ -1,0 +1,79 @@
+name: Test xorf.c3l
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  C3_VERSION: "0.8.7"
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+          - windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install C3 (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          URL="https://github.com/c3lang/c3c/releases/download/v${C3_VERSION}"
+
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            curl -fL "$URL/c3-macos.zip" -o c3.zip
+            unzip -q c3.zip -d "$HOME"
+
+            chmod +x "$HOME/c3/c3c"
+            xattr -d com.apple.quarantine "$HOME/c3/c3c" || true
+          else
+            curl -fL "$URL/c3-linux-static.tar.gz" -o c3.tar.gz
+            tar -xzf c3.tar.gz -C "$HOME"
+
+            chmod +x "$HOME/c3/c3c"
+          fi
+
+          echo "$HOME/c3" >> "$GITHUB_PATH"
+
+      - name: Install C3 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/c3lang/c3c/releases/download/v$env:C3_VERSION/c3-windows.zip"
+
+          Invoke-WebRequest -Uri $url -OutFile c3.zip
+          Expand-Archive -Path c3.zip -DestinationPath $HOME
+
+          $compiler = Get-ChildItem -Path $HOME/c3 -Filter c3c.exe -Recurse |
+            Select-Object -First 1
+
+          if (!$compiler) {
+            throw "C3 compiler not found"
+          }
+
+          $compiler.DirectoryName >> $env:GITHUB_PATH
+
+      - name: Check C3
+        run: c3c --version
+
+      - name: Run tests (Debug)
+        run: c3c test -O0
+
+      - name: Run tests (Optimized)
+        run: c3c test -O2
