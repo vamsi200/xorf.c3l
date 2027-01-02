@@ -4,6 +4,7 @@ import fuse;
 import binaryfuse;
 import std::core::test;
 import std::math::random;
+import std::os::env;
 
 macro void @check_state(filter, ulong[] keys, usz width) @local {
     test::@check(filter.len() == keys.len);
